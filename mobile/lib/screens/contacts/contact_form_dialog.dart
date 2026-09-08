@@ -157,7 +157,7 @@ class _ContactFormDialogState extends State<ContactFormDialog> {
 
               // Relationship Dropdown
               DropdownButtonFormField<String>(
-                value: _selectedRelationship,
+                initialValue: _selectedRelationship,
                 dropdownColor: AppTheme.surfaceDark,
                 style: const TextStyle(color: Colors.white),
                 decoration: const InputDecoration(

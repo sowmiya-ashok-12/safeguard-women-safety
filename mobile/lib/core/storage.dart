@@ -3,9 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class SecureStorageService {
   static const FlutterSecureStorage _secureStorage = FlutterSecureStorage(
-    aOptions: AndroidOptions(
-      encryptedSharedPreferences: true,
-    ),
+    aOptions: AndroidOptions(),
   );
 
   static Future<void> write(String key, String value) async {

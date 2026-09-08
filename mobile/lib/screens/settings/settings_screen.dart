@@ -53,6 +53,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       Permission.camera,
       Permission.microphone,
       Permission.notification,
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        Permission.ignoreBatteryOptimizations,
     ];
     final statuses = <Permission, PermissionStatus>{};
     for (final permission in permissions) {
@@ -255,7 +257,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: _testSuccess ? AppTheme.successGreen.withOpacity(0.15) : AppTheme.errorRed.withOpacity(0.15),
+                        color: _testSuccess ? AppTheme.successGreen.withValues(alpha: 0.15) : AppTheme.errorRed.withValues(alpha: 0.15),
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
                           color: _testSuccess ? AppTheme.successGreen : AppTheme.errorRed,
@@ -390,6 +392,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _buildPermissionRow('Microphone', Permission.microphone, Icons.mic),
                   const Divider(color: AppTheme.cardBorder, height: 16),
                   _buildPermissionRow('Notifications', Permission.notification, Icons.notifications),
+                  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
+                    const Divider(color: AppTheme.cardBorder, height: 16),
+                    _buildPermissionRow('Unrestricted Battery', Permission.ignoreBatteryOptimizations, Icons.battery_charging_full),
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8, bottom: 4),
+                      child: Text(
+                        '💡 For uninterrupted live GPS tracking during lock screen or background, allow Unrestricted Battery usage in Android App Settings.',
+                        style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                   OutlinedButton.icon(
                     onPressed: () => openAppSettings(),
@@ -437,7 +450,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           decoration: BoxDecoration(
-            color: isGranted ? AppTheme.successGreen.withOpacity(0.15) : AppTheme.errorRed.withOpacity(0.15),
+            color: isGranted ? AppTheme.successGreen.withValues(alpha: 0.15) : AppTheme.errorRed.withValues(alpha: 0.15),
             borderRadius: BorderRadius.circular(8),
           ),
           child: Text(

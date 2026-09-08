@@ -6,8 +6,10 @@ import '../../providers/contact_provider.dart';
 import '../../providers/sos_provider.dart';
 import '../auth/login_screen.dart';
 import '../contacts/contacts_screen.dart';
+import '../dashboard/emergency_dashboard_screen.dart';
 import '../settings/settings_screen.dart';
 import '../sos/sos_active_screen.dart';
+
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -16,7 +18,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateMixin {
+class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late AnimationController _pulseController;
   late Animation<double> _pulseAnimation;
   late Animation<double> _glowAnimation;
@@ -24,6 +26,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1400),
@@ -37,15 +41,46 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
 
-    // Initial contacts load
+    // Initial contacts load and SOS session recovery
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Provider.of<ContactProvider>(context, listen: false).fetchContacts();
-      Provider.of<SosProvider>(context, listen: false).retryPendingUploads();
+      if (mounted) {
+        Provider.of<ContactProvider>(context, listen: false).fetchContacts();
+        Provider.of<SosProvider>(context, listen: false).retryPendingUploads();
+        _checkAndNavigateToActiveSos();
+      }
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkAndNavigateToActiveSos();
+    }
+  }
+
+  Future<void> _checkAndNavigateToActiveSos() async {
+    if (!mounted) return;
+    final sosProvider = Provider.of<SosProvider>(context, listen: false);
+    final isActive = await sosProvider.checkAndRestoreActiveSos();
+    if (isActive && mounted && sosProvider.activeEvent != null) {
+      final event = sosProvider.activeEvent!;
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => SosActiveScreen(
+              eventId: event.id,
+              initialLatitude: event.latitude,
+              initialLongitude: event.longitude,
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pulseController.dispose();
     super.dispose();
   }
@@ -81,8 +116,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         ),
       );
 
-      if (proceed != true) return;
+    if (proceed != true) return;
     }
+
+    if (!mounted) return;
 
     final sosProvider = Provider.of<SosProvider>(context, listen: false);
     final success = await sosProvider.startSos();
@@ -137,7 +174,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
             icon: const Icon(Icons.logout_rounded, color: AppTheme.textSecondary),
             onPressed: () async {
               await Provider.of<AuthProvider>(context, listen: false).logout();
-              if (mounted) {
+              if (context.mounted) {
                 Navigator.of(context).pushAndRemoveUntil(
                   MaterialPageRoute(builder: (_) => const LoginScreen()),
                   (route) => false,
@@ -226,50 +263,72 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                       builder: (context, child) {
                         return Transform.scale(
                           scale: _pulseAnimation.value,
-                          child: GestureDetector(
-                            onTap: sos.isLoading ? null : _handleSosTrigger,
-                            child: Container(
-                              width: 210,
-                              height: 210,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: AppTheme.emergencyGradient,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: AppTheme.crimsonGlow,
-                                    blurRadius: _glowAnimation.value,
-                                    spreadRadius: _glowAnimation.value / 3,
-                                  ),
-                                ],
-                              ),
-                              child: Center(
-                                child: sos.isLoading
-                                    ? const CircularProgressIndicator(color: Colors.white)
-                                    : Column(
-                                        mainAxisAlignment: MainAxisAlignment.center,
-                                        children: const [
-                                          Icon(Icons.touch_app_rounded, size: 48, color: Colors.white),
-                                          SizedBox(height: 8),
-                                          Text(
-                                            'SOS',
-                                            style: TextStyle(
-                                              fontSize: 38,
-                                              fontWeight: FontWeight.w900,
-                                              color: Colors.white,
-                                              letterSpacing: 2.0,
+                          child: Semantics(
+                            button: true,
+                            label: sos.isLoading
+                                ? 'Activating emergency SOS, please wait'
+                                : 'Emergency SOS button. Tap to start emergency tracking and dispatch alerts',
+                            enabled: !sos.isLoading,
+                            child: GestureDetector(
+                              onTap: sos.isLoading ? null : _handleSosTrigger,
+                              child: Container(
+                                width: 210,
+                                height: 210,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: AppTheme.emergencyGradient,
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: AppTheme.crimsonGlow,
+                                      blurRadius: _glowAnimation.value,
+                                      spreadRadius: _glowAnimation.value / 3,
+                                    ),
+                                  ],
+                                ),
+                                child: Center(
+                                  child: sos.isLoading
+                                      ? Column(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: const [
+                                            CircularProgressIndicator(color: Colors.white),
+                                            SizedBox(height: 12),
+                                            Text(
+                                              'ACTIVATING SOS...',
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.bold,
+                                                letterSpacing: 1.0,
+                                              ),
                                             ),
-                                          ),
-                                          Text(
-                                            'TAP FOR EMERGENCY',
-                                            style: TextStyle(
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.bold,
-                                              color: Colors.white70,
-                                              letterSpacing: 1.0,
+                                          ],
+                                        )
+                                      : Column(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: const [
+                                            Icon(Icons.touch_app_rounded, size: 48, color: Colors.white),
+                                            SizedBox(height: 8),
+                                            Text(
+                                              'SOS',
+                                              style: TextStyle(
+                                                fontSize: 38,
+                                                fontWeight: FontWeight.w900,
+                                                color: Colors.white,
+                                                letterSpacing: 2.0,
+                                              ),
                                             ),
-                                          ),
-                                        ],
-                                      ),
+                                            Text(
+                                              'TAP FOR EMERGENCY',
+                                              style: TextStyle(
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.bold,
+                                                color: Colors.white70,
+                                                letterSpacing: 1.0,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                ),
                               ),
                             ),
                           ),
@@ -281,6 +340,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               ),
 
               const SizedBox(height: 36),
+
 
               // Emergency Contacts Shortcut Card
               Consumer<ContactProvider>(
@@ -344,6 +404,71 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                 },
               ),
 
+              const SizedBox(height: 16),
+
+              // Emergency Dashboard Shortcut Card
+              Consumer<SosProvider>(
+                builder: (context, sos, _) {
+                  return InkWell(
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const EmergencyDashboardScreen()),
+                      );
+                    },
+                    borderRadius: BorderRadius.circular(16),
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: AppTheme.surfaceDark,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: sos.isSosActive ? AppTheme.primaryCrimson : AppTheme.cardBorder,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: AppTheme.backgroundDark,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(
+                              Icons.dashboard_customize_rounded,
+                              color: sos.isSosActive ? AppTheme.primaryCrimson : AppTheme.secondarySky,
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Emergency Dashboard',
+                                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.white),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  sos.isSosActive
+                                      ? '🚨 1 Active Emergency — Live location tracking'
+                                      : 'View past SOS history & session timelines',
+                                  style: TextStyle(
+                                    color: sos.isSosActive ? AppTheme.primaryCrimson : AppTheme.textSecondary,
+                                    fontSize: 13,
+                                    fontWeight: sos.isSosActive ? FontWeight.bold : FontWeight.normal,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Icon(Icons.chevron_right, color: AppTheme.textSecondary),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+
               const SizedBox(height: 24),
 
             ],
@@ -352,5 +477,5 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       ),
     );
   }
-
 }
+

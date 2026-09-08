@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:camera_platform_interface/camera_platform_interface.dart';
+import 'package:provider/provider.dart';
+import 'package:women_safety_mobile/providers/sos_provider.dart';
 import 'package:women_safety_mobile/screens/sos/sos_active_screen.dart';
 
 class MockCameraPlatform extends CameraPlatform {
@@ -135,11 +137,14 @@ void main() {
       micPermissionValue = 1;
 
       await tester.pumpWidget(
-        const MaterialApp(
-          home: SosActiveScreen(
-            eventId: 'event-123',
-            initialLatitude: 12.34,
-            initialLongitude: 56.78,
+        ChangeNotifierProvider<SosProvider>(
+          create: (_) => SosProvider(),
+          child: const MaterialApp(
+            home: SosActiveScreen(
+              eventId: 'event-123',
+              initialLatitude: 12.34,
+              initialLongitude: 56.78,
+            ),
           ),
         ),
       );
@@ -156,11 +161,14 @@ void main() {
       micPermissionValue = 0; // Denied
 
       await tester.pumpWidget(
-        const MaterialApp(
-          home: SosActiveScreen(
-            eventId: 'event-123',
-            initialLatitude: 12.34,
-            initialLongitude: 56.78,
+        ChangeNotifierProvider<SosProvider>(
+          create: (_) => SosProvider(),
+          child: const MaterialApp(
+            home: SosActiveScreen(
+              eventId: 'event-123',
+              initialLatitude: 12.34,
+              initialLongitude: 56.78,
+            ),
           ),
         ),
       );
@@ -177,11 +185,14 @@ void main() {
       micPermissionValue = 4; // Permanently Denied
 
       await tester.pumpWidget(
-        const MaterialApp(
-          home: SosActiveScreen(
-            eventId: 'event-123',
-            initialLatitude: 12.34,
-            initialLongitude: 56.78,
+        ChangeNotifierProvider<SosProvider>(
+          create: (_) => SosProvider(),
+          child: const MaterialApp(
+            home: SosActiveScreen(
+              eventId: 'event-123',
+              initialLatitude: 12.34,
+              initialLongitude: 56.78,
+            ),
           ),
         ),
       );
@@ -197,11 +208,14 @@ void main() {
       micPermissionValue = 1;
 
       await tester.pumpWidget(
-        const MaterialApp(
-          home: SosActiveScreen(
-            eventId: 'event-123',
-            initialLatitude: 12.34,
-            initialLongitude: 56.78,
+        ChangeNotifierProvider<SosProvider>(
+          create: (_) => SosProvider(),
+          child: const MaterialApp(
+            home: SosActiveScreen(
+              eventId: 'event-123',
+              initialLatitude: 12.34,
+              initialLongitude: 56.78,
+            ),
           ),
         ),
       );

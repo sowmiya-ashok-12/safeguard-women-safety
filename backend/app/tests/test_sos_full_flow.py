@@ -144,3 +144,84 @@ async def test_full_sos_lifecycle():
         # Verify status is now cancelled
         status_after_cancel = await ac.get("/sos/status", headers=headers)
         assert status_after_cancel.json()["active"] is False
+
+        # 8. Verify further location updates are rejected after cancellation
+        post_cancel_loc = await ac.post(f"/sos/{event_id}/location", json={
+            "latitude": 13.0840,
+            "longitude": 80.2720
+        }, headers=headers)
+        assert post_cancel_loc.status_code == 400
+        assert "Cannot update location for resolved SOS session" in post_cancel_loc.json()["detail"]
+
+        # 9. Verify resolved tracking page HTML shows 'Emergency Resolved'
+        resolved_html = await ac.get(f"/sos/track/{tracking_token}", headers={"Accept": "text/html"})
+        assert resolved_html.status_code == 200
+        assert "Emergency Resolved" in resolved_html.text
+        assert "Live location tracking has ended" in resolved_html.text
+
+        # 10. Verify invalid tracking token returns 404
+        invalid_track = await ac.get("/sos/track/invalid-non-existent-token", headers={"Accept": "application/json"})
+        assert invalid_track.status_code == 404
+
+@pytest.mark.asyncio
+async def test_websocket_security_and_lifecycle():
+    from app.routes.sos import websocket_endpoint, manager
+    from fastapi import WebSocketDisconnect
+
+    class MockWebSocket:
+        def __init__(self):
+            self.accepted = False
+            self.closed = False
+            self.close_code = None
+            self.close_reason = None
+            self.sent_messages = []
+
+        async def accept(self):
+            self.accepted = True
+
+        async def close(self, code=1000, reason=None):
+            self.closed = True
+            self.close_code = code
+            self.close_reason = reason
+
+        async def send_json(self, data):
+            self.sent_messages.append(data)
+
+        async def receive_text(self):
+            raise WebSocketDisconnect()
+
+    async with get_async_client() as ac:
+        token = await create_user_and_login(ac, "WS Tester", "wstester@test.com")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Activate SOS
+        activate_res = await ac.post("/sos/activate", json={
+            "latitude": 12.9716,
+            "longitude": 77.5946
+        }, headers=headers)
+        assert activate_res.status_code == 200
+        tracking_token = activate_res.json()["tracking_token"]
+
+    # 2. Invalid tracking token is rejected
+    invalid_ws = MockWebSocket()
+    await websocket_endpoint(invalid_ws, "nonexistent-invalid-token")
+    assert invalid_ws.closed is True
+    assert invalid_ws.close_code == 1008
+    assert invalid_ws.accepted is False
+
+    # 3. Valid tracking token connects & accepts
+    valid_ws = MockWebSocket()
+    await websocket_endpoint(valid_ws, tracking_token)
+    assert valid_ws.accepted is True
+
+    # 4. Broadcast receives live location
+    await manager.connect(tracking_token, valid_ws)
+    await manager.broadcast_location(tracking_token, {
+        "type": "location_update",
+        "latitude": 12.9720,
+        "longitude": 77.5950
+    })
+    assert len(valid_ws.sent_messages) == 1
+    assert valid_ws.sent_messages[0]["latitude"] == 12.9720
+    manager.disconnect(tracking_token, valid_ws)
+

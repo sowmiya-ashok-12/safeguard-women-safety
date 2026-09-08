@@ -1,7 +1,8 @@
 import uuid
+import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, HTTPException, Depends, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from pymongo.errors import ServerSelectionTimeoutError, PyMongoError
 
@@ -12,7 +13,10 @@ from app.services.auth_service import (
     create_access_token,
 )
 from app.database import get_database
+from app.config import settings
+from app.services.rate_limiter import check_rate_limit
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -22,7 +26,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # ============================================================
 
 @router.post("/register", response_model=UserResponse)
-async def register(user: UserCreate):
+async def register(user: UserCreate, request: Request):
+    check_rate_limit(request, settings.RATE_LIMIT_AUTH, key_prefix="auth_register")
     db = get_database()
     email = user.email.lower()
 
@@ -30,21 +35,21 @@ async def register(user: UserCreate):
         existing_user = await db.users.find_one({"email": email})
 
     except ServerSelectionTimeoutError:
-        print(f"DB connection error while checking user {email}")
+        logger.error(f"DB connection error while checking user {email}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database unavailable",
         )
 
     except PyMongoError as e:
-        print(f"DB error while checking user {email}: {e}")
+        logger.error(f"DB error while checking user {email}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database error",
         )
 
     if existing_user:
-        print(f"Registration failed: Email {email} already exists")
+        logger.warning(f"Registration failed: Email {email} already exists")
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email already registered",
@@ -65,14 +70,14 @@ async def register(user: UserCreate):
         await db.users.insert_one(new_user)
 
     except ServerSelectionTimeoutError:
-        print(f"DB connection error while inserting user {email}")
+        logger.error(f"DB connection error while inserting user {email}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database unavailable",
         )
 
     except PyMongoError as e:
-        print(f"DB error while inserting user {email}: {e}")
+        logger.error(f"DB error while inserting user {email}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database error",
@@ -86,16 +91,11 @@ async def register(user: UserCreate):
 # ============================================================
 # NORMAL LOGIN
 # Used by the Flutter mobile application.
-# Accepts JSON:
-#
-# {
-#   "email": "safeguard.test@gmail.com",
-#   "password": "SafeGuard@123"
-# }
 # ============================================================
 
 @router.post("/login", response_model=Token)
-async def login(user_credentials: UserLogin):
+async def login(user_credentials: UserLogin, request: Request):
+    check_rate_limit(request, settings.RATE_LIMIT_AUTH, key_prefix="auth_login")
     db = get_database()
 
     email = user_credentials.email.lower()
@@ -105,28 +105,28 @@ async def login(user_credentials: UserLogin):
         user = await db.users.find_one({"email": email})
 
     except ServerSelectionTimeoutError:
-        print(f"DB connection error while logging in {email}")
+        logger.error(f"DB connection error while logging in {email}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database unavailable",
         )
 
     except PyMongoError as e:
-        print(f"DB error while logging in {email}: {e}")
+        logger.error(f"DB error while logging in {email}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database error",
         )
 
     if not user:
-        print(f"Login failed: User with email {email} not found")
+        logger.warning(f"Login failed: User with email {email} not found")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
         )
 
     if not verify_password(password, user["password_hash"]):
-        print(f"Login failed: Incorrect password for {email}")
+        logger.warning(f"Login failed: Incorrect password for {email}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -136,7 +136,7 @@ async def login(user_credentials: UserLogin):
         data={"sub": str(user["_id"])}
     )
 
-    print(f"Login successful for {email}")
+    logger.info(f"Login successful for user {user['_id']}")
 
     return {
         "access_token": access_token,
@@ -147,21 +147,16 @@ async def login(user_credentials: UserLogin):
 # ============================================================
 # OAUTH2 LOGIN
 # Used by Swagger's "Authorize" button.
-#
-# Swagger sends:
-# username = email
-# password = password
-#
-# IMPORTANT:
-# OAuth2 requires the field to be called "username",
-# even though our actual username is the user's email.
 # ============================================================
 
 @router.post("/token", response_model=Token)
 async def token(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
 ):
+    check_rate_limit(request, settings.RATE_LIMIT_AUTH, key_prefix="auth_token")
     db = get_database()
+
 
     email = form_data.username.lower()
     password = form_data.password

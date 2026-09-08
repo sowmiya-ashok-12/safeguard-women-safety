@@ -7,7 +7,6 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/theme.dart';
 import '../../providers/sos_provider.dart';
-import '../../services/pending_upload_service.dart';
 
 class SosActiveScreen extends StatefulWidget {
   final String eventId;
@@ -131,7 +130,14 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
     } catch (_) {}
   }
 
+  bool _isStopping = false;
+
   Future<void> _stopRecordingAndCancelSos() async {
+    if (_isStopping) return;
+    setState(() {
+      _isStopping = true;
+    });
+
     _durationTimer?.cancel();
 
     String? recordedFilePath;
@@ -163,6 +169,7 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
     }
   }
 
+
   @override
   void dispose() {
     _durationTimer?.cancel();
@@ -187,8 +194,16 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
             whatsappStatusText = 'SENT';
             whatsappStatusColor = AppTheme.successGreen;
             break;
+          case WhatsAppDeliveryState.delivered:
+            whatsappStatusText = 'DELIVERED';
+            whatsappStatusColor = AppTheme.successGreen;
+            break;
+          case WhatsAppDeliveryState.prepared:
+            whatsappStatusText = 'PREPARED (MANUAL SEND)';
+            whatsappStatusColor = AppTheme.secondarySky;
+            break;
           case WhatsAppDeliveryState.sending:
-            whatsappStatusText = 'PENDING';
+            whatsappStatusText = 'SENDING';
             whatsappStatusColor = AppTheme.warningAmber;
             break;
           case WhatsAppDeliveryState.configRequired:
@@ -199,9 +214,10 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
             whatsappStatusText = 'FAILED';
             whatsappStatusColor = AppTheme.errorRed;
             break;
-          default:
-            whatsappStatusText = 'SENT';
-            whatsappStatusColor = AppTheme.successGreen;
+          case WhatsAppDeliveryState.idle:
+            whatsappStatusText = 'IDLE';
+            whatsappStatusColor = AppTheme.textSecondary;
+            break;
         }
 
         String videoStatusText;
@@ -228,8 +244,8 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
             videoStatusColor = AppTheme.errorRed;
         }
 
-        return WillPopScope(
-          onWillPop: () async => false, // Prevent accidental back button press during active SOS
+        return PopScope(
+          canPop: false, // Prevent accidental back button press during active SOS
           child: Scaffold(
             backgroundColor: AppTheme.backgroundDark,
             body: SafeArea(
@@ -310,7 +326,7 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                 decoration: BoxDecoration(
-                                  color: Colors.black.withOpacity(0.7),
+                                  color: Colors.black.withValues(alpha: 0.7),
                                   borderRadius: BorderRadius.circular(20),
                                   border: Border.all(color: AppTheme.errorRed),
                                 ),
@@ -346,7 +362,7 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                 decoration: BoxDecoration(
-                                  color: Colors.black.withOpacity(0.7),
+                                  color: Colors.black.withValues(alpha: 0.7),
                                   borderRadius: BorderRadius.circular(20),
                                 ),
                                 child: Text(
@@ -367,7 +383,7 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                                 decoration: BoxDecoration(
-                                  color: Colors.black.withOpacity(0.7),
+                                  color: Colors.black.withValues(alpha: 0.7),
                                   borderRadius: BorderRadius.circular(12),
                                 ),
                                 child: Row(
@@ -457,6 +473,14 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
                           const SizedBox(height: 8),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: const [
+                              Text('Background Tracking:', style: TextStyle(color: AppTheme.textSecondary, fontSize: 13)),
+                              Text('RUNNING', style: TextStyle(color: AppTheme.secondarySky, fontWeight: FontWeight.bold, fontSize: 13)),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
                               const Text('Video Evidence:', style: TextStyle(color: AppTheme.textSecondary, fontSize: 13)),
                               Text(videoStatusText, style: TextStyle(color: videoStatusColor, fontWeight: FontWeight.bold, fontSize: 13)),
@@ -466,30 +490,96 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
                       ),
                     ),
 
+                    if (sosProvider.activeEvent?.primaryDeepLink != null &&
+                        sosProvider.whatsappState == WhatsAppDeliveryState.prepared) ...[
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppTheme.successGreen,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                          ),
+                          onPressed: () async {
+                            final link = sosProvider.activeEvent?.primaryDeepLink;
+                            if (link != null) {
+                              final uri = Uri.parse(link);
+                              if (await canLaunchUrl(uri)) {
+                                await launchUrl(uri, mode: LaunchMode.externalApplication);
+                              }
+                            }
+                          },
+                          icon: const Icon(Icons.chat_rounded, size: 20),
+                          label: const Text(
+                            'OPEN WHATSAPP TO SEND ALERT',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, letterSpacing: 0.5),
+                          ),
+                        ),
+                      ),
+                    ],
+
                     const SizedBox(height: 16),
 
                     // Press & Hold to Cancel Button
-                    GestureDetector(
-                      onLongPress: _stopRecordingAndCancelSos,
-                      child: Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(vertical: 18),
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFF334155), Color(0xFF1E293B)],
-                          ),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: Colors.white24, width: 1.5),
-                        ),
-                        child: const Center(
-                          child: Text(
-                            'PRESS & HOLD TO CANCEL SOS',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 1.1,
+                    Semantics(
+                      button: true,
+                      label: _isStopping
+                          ? 'Stopping emergency SOS and finalizing evidence'
+                          : 'Press and hold to cancel and stop emergency SOS',
+                      enabled: !_isStopping,
+                      child: GestureDetector(
+                        onLongPress: _isStopping ? null : _stopRecordingAndCancelSos,
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(vertical: 18),
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: _isStopping
+                                  ? [const Color(0xFFEAB308), const Color(0xFFCA8A04)]
+                                  : [const Color(0xFF334155), const Color(0xFF1E293B)],
                             ),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: _isStopping ? Colors.yellowAccent : Colors.white24,
+                              width: 1.5,
+                            ),
+                          ),
+                          child: Center(
+                            child: _isStopping
+                                ? Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: const [
+                                      SizedBox(
+                                        width: 20,
+                                        height: 20,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2.5,
+                                          color: Colors.black,
+                                        ),
+                                      ),
+                                      SizedBox(width: 12),
+                                      Text(
+                                        'STOPPING SOS & FINALIZING EVIDENCE...',
+                                        style: TextStyle(
+                                          color: Colors.black,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.bold,
+                                          letterSpacing: 0.8,
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                : const Text(
+                                    'PRESS & HOLD TO CANCEL SOS',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 1.1,
+                                    ),
+                                  ),
                           ),
                         ),
                       ),
@@ -504,3 +594,4 @@ class _SosActiveScreenState extends State<SosActiveScreen> with SingleTickerProv
     );
   }
 }
+

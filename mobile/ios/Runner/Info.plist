@@ -45,5 +45,19 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>SafeGuard requires access to your location to share your live coordinates with emergency contacts during an active SOS.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>SafeGuard requires background location access to continue tracking your location and alerting emergency contacts when the screen is locked or the app is minimized during an SOS emergency.</string>
+	<key>NSLocationAlwaysUsageDescription</key>
+	<string>SafeGuard requires background location access to safeguard you during active SOS emergencies.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>SafeGuard uses your camera to record emergency video evidence when SOS is activated.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SafeGuard uses your microphone to capture audio evidence during active SOS emergencies.</string>
 </dict>
 </plist>

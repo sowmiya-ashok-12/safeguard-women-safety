@@ -101,4 +101,46 @@ class SosService {
   static Future<void> revokeVideoToken(String eventId) async {
     await ApiService.post('/sos/$eventId/video/revoke', requiresAuth: true);
   }
+
+  static Future<SosHistoryResponse> getHistory({
+    int page = 1,
+    int limit = 10,
+    String? status,
+  }) async {
+    String endpoint = '/sos/history?page=$page&limit=$limit';
+    if (status != null && status.isNotEmpty) {
+      endpoint += '&status=$status';
+    }
+    final response = await ApiService.get(endpoint, requiresAuth: true);
+    if (response is Map<String, dynamic>) {
+      return SosHistoryResponse.fromJson(response);
+    }
+    return SosHistoryResponse(
+      success: false,
+      page: page,
+      limit: limit,
+      totalCount: 0,
+      totalPages: 1,
+      events: [],
+    );
+  }
+
+  static Future<Map<String, dynamic>> getEventDetail(String eventId) async {
+    final response = await ApiService.get('/sos/events/$eventId', requiresAuth: true);
+    if (response is Map<String, dynamic>) {
+      return response;
+    }
+    throw ApiException('Invalid event detail response');
+  }
+
+  static Future<List<SosTimelineItem>> getEventTimeline(String eventId) async {
+    final response = await ApiService.get('/sos/events/$eventId/timeline', requiresAuth: true);
+    if (response is Map<String, dynamic> && response['timeline'] is List) {
+      return (response['timeline'] as List)
+          .map((item) => SosTimelineItem.fromJson(item as Map<String, dynamic>))
+          .toList();
+    }
+    return [];
+  }
 }
+

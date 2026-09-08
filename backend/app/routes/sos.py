@@ -11,7 +11,9 @@ from pydantic import BaseModel
 from app.database import get_database
 from app.dependencies import get_current_user
 from app.config import settings
+from app.services.notification_service import notification_service
 from app.services.twilio_service import send_whatsapp_message, normalize_whatsapp_number
+from app.services.rate_limiter import check_rate_limit
 
 router = APIRouter(prefix="/sos", tags=["SOS"])
 
@@ -29,17 +31,18 @@ class ConnectionManager:
 
     def disconnect(self, tracking_token: str, websocket: WebSocket):
         if tracking_token in self.active_connections:
-            self.active_connections[tracking_token].remove(websocket)
+            if websocket in self.active_connections[tracking_token]:
+                self.active_connections[tracking_token].remove(websocket)
             if not self.active_connections[tracking_token]:
                 del self.active_connections[tracking_token]
 
     async def broadcast_location(self, tracking_token: str, data: dict):
         if tracking_token in self.active_connections:
-            for connection in self.active_connections[tracking_token]:
+            for connection in list(self.active_connections[tracking_token]):
                 try:
                     await connection.send_json(data)
                 except Exception:
-                    pass
+                    self.disconnect(tracking_token, connection)
 
 manager = ConnectionManager()
 
@@ -58,8 +61,10 @@ class SOSLocationUpdateRequest(BaseModel):
 @router.post("")
 async def activate_sos(
     req: SOSActivateRequest,
+    request: Request,
     current_user=Depends(get_current_user)
 ):
+    check_rate_limit(request, settings.RATE_LIMIT_SOS_ACTIVATE, key_prefix="sos_activate", user_id=str(current_user["id"]))
     database = get_database()
 
     # Cancel previous active SOS
@@ -119,54 +124,19 @@ async def activate_sos(
 
     contacts = await contacts_cursor.to_list(length=100)
 
-    notification_sent = False
-    errors = []
-
-    # Send WhatsApp notification
+    # Format tracking URL
     user_name = current_user.get("name", "Your emergency contact")
     base_url = (settings.PUBLIC_BASE_URL or settings.BASE_URL).rstrip("/")
     tracking_url = f"{base_url}/sos/track/{tracking_token}"
-    activation_time = event["activated_at"].strftime('%Y-%m-%d %H:%M:%S') + " UTC"
 
-    message_body = (
-        f"🚨 EMERGENCY SOS\n\n"
-        f"{user_name} has activated an SOS and may need immediate help.\n\n"
-        f"🕐 Time:\n"
-        f"{activation_time}\n\n"
-        f"📍 Current location:\n"
-        f"{maps_url}\n\n"
-        f"🔴 Status:\n"
-        f"ACTIVE\n\n"
-        f"🎥 Emergency evidence:\n"
-        f"{tracking_url}"
+    # Dispatch emergency notifications through truthful notification_service
+    notif_summary = await notification_service.dispatch_emergency_notification(
+        user_name=user_name,
+        tracking_url=tracking_url,
+        contacts=contacts,
+        event_id=event_id,
+        database=database
     )
-
-    for contact in contacts:
-        phone = contact.get("phone")
-
-        if not phone:
-            continue
-
-        try:
-            whatsapp_number = normalize_whatsapp_number(phone)
-            success, msg, info = send_whatsapp_message(
-                to_number=whatsapp_number,
-                body=message_body
-            )
-
-            if success:
-                notification_sent = True
-                print(f"WhatsApp SOS sent to {whatsapp_number}")
-                print(f"Message SID: {info}")
-            else:
-                error_message = f"Failed to send WhatsApp to {whatsapp_number}: {msg}"
-                print(error_message)
-                errors.append(error_message)
-
-        except Exception as ex:
-            error_message = f"Failed to process contact {phone}: {str(ex)}"
-            print(error_message)
-            errors.append(error_message)
 
     return {
         "success": True,
@@ -180,8 +150,10 @@ async def activate_sos(
         },
         "maps_url": maps_url,
         "tracking_token": tracking_token,
-        "notification_sent": notification_sent,
-        "errors": errors if errors else None
+        "tracking_url": tracking_url,
+        "notification_sent": notif_summary["auto_delivered"],
+        "notifications": notif_summary,
+        "errors": [r["error_message"] for r in notif_summary["results"] if r.get("error_message")] or None
     }
 
 
@@ -189,8 +161,10 @@ async def activate_sos(
 async def update_sos_location(
     event_id: str,
     req: SOSLocationUpdateRequest,
+    request: Request,
     current_user=Depends(get_current_user)
 ):
+    check_rate_limit(request, settings.RATE_LIMIT_LOCATION_UPDATE, key_prefix="sos_location", user_id=str(current_user["id"]))
     database = get_database()
 
     event = await database.emergency_events.find_one(
@@ -209,6 +183,12 @@ async def update_sos_location(
         raise HTTPException(
             status_code=403,
             detail="Not authorized to update this event location"
+        )
+
+    if event.get("status") != "ACTIVE":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot update location for resolved SOS session"
         )
 
     maps_url = (
@@ -259,10 +239,17 @@ async def update_sos_location(
     }
 
 
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, WebSocket, WebSocketDisconnect, Request, Query
+
+
 @router.get("/status")
+@router.get("/active")
 async def get_sos_status(
+    request: Request,
     current_user=Depends(get_current_user)
 ):
+    check_rate_limit(request, settings.RATE_LIMIT_TRACKING, key_prefix="sos_status")
     database = get_database()
 
     event = await database.emergency_events.find_one(
@@ -279,19 +266,339 @@ async def get_sos_status(
             "message": "No active SOS"
         }
 
+    now = datetime.now(timezone.utc)
+    activated_at = event["activated_at"]
+    if activated_at.tzinfo is None:
+        activated_at = activated_at.replace(tzinfo=timezone.utc)
+    duration_seconds = int((now - activated_at).total_seconds())
+
+    base_url = (settings.PUBLIC_BASE_URL or settings.BASE_URL).rstrip("/")
+    tracking_token = event.get("tracking_token")
+    tracking_url = f"{base_url}/sos/track/{tracking_token}" if tracking_token else None
+
+    # Count locations & evidence
+    location_count = await database.sos_locations.count_documents({"event_id": event["id"]})
+    evidence_count = await database.sos_evidence.count_documents({"event_id": event["id"]})
+    if event.get("video_saved_path"):
+        evidence_count += 1
+
     return {
         "active": True,
         "event_id": event["id"],
         "status": event["status"],
-        "activated_at": event["activated_at"],
-        "tracking_token": event.get("tracking_token"),
-        "maps_url": event.get("maps_url")
+        "activated_at": activated_at.isoformat(),
+        "duration_seconds": max(0, duration_seconds),
+        "latitude": event.get("latitude"),
+        "longitude": event.get("longitude"),
+        "tracking_token": tracking_token,
+        "tracking_url": tracking_url,
+        "maps_url": event.get("maps_url"),
+        "location_count": location_count,
+        "evidence_count": evidence_count,
+        "video_notification_sent": event.get("video_notification_sent", False)
     }
 
 
+def mask_phone_number(phone: Optional[str]) -> str:
+    """Mask phone number for privacy in dashboard logs (e.g. +91 98*** **210)."""
+    if not phone or len(phone) < 6:
+        return phone or ""
+    return f"{phone[:4]}*** **{phone[-3:]}"
+
+
+@router.get("/history")
+async def get_sos_history(
+    request: Request,
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=50),
+    status: Optional[str] = Query(None),
+    current_user=Depends(get_current_user)
+):
+    check_rate_limit(request, settings.RATE_LIMIT_TRACKING, key_prefix="sos_history")
+    database = get_database()
+
+    query = {"user_id": str(current_user["id"])}
+    if status:
+        query["status"] = status.upper()
+
+    total_count = await database.emergency_events.count_documents(query)
+    total_pages = max(1, (total_count + limit - 1) // limit)
+    skip = (page - 1) * limit
+
+    cursor = database.emergency_events.find(query).sort("activated_at", -1).skip(skip).limit(limit)
+    events = await cursor.to_list(length=limit)
+
+    base_url = (settings.PUBLIC_BASE_URL or settings.BASE_URL).rstrip("/")
+
+    results = []
+    for ev in events:
+        act_at = ev.get("activated_at")
+        if isinstance(act_at, datetime) and act_at.tzinfo is None:
+            act_at = act_at.replace(tzinfo=timezone.utc)
+        
+        canc_at = ev.get("cancelled_at")
+        if isinstance(canc_at, datetime) and canc_at.tzinfo is None:
+            canc_at = canc_at.replace(tzinfo=timezone.utc)
+
+        duration_sec = None
+        if act_at:
+            end_time = canc_at if canc_at else datetime.now(timezone.utc)
+            duration_sec = max(0, int((end_time - act_at).total_seconds()))
+
+        # Location count
+        loc_count = await database.sos_locations.count_documents({"event_id": ev["id"]})
+        # Evidence count
+        ev_count = await database.sos_evidence.count_documents({"event_id": ev["id"]})
+        if ev.get("video_saved_path"):
+            ev_count += 1
+
+        tracking_token = ev.get("tracking_token")
+        tracking_url = f"{base_url}/sos/track/{tracking_token}" if tracking_token else None
+
+        results.append({
+            "id": ev["id"],
+            "event_id": ev["id"],
+            "status": ev.get("status", "CANCELLED"),
+            "activated_at": act_at.isoformat() if act_at else None,
+            "cancelled_at": canc_at.isoformat() if canc_at else None,
+            "duration_seconds": duration_sec,
+            "latitude": ev.get("latitude"),
+            "longitude": ev.get("longitude"),
+            "maps_url": ev.get("maps_url"),
+            "tracking_url": tracking_url,
+            "location_count": loc_count,
+            "evidence_count": ev_count,
+            "video_notification_sent": ev.get("video_notification_sent", False)
+        })
+
+    return {
+        "success": True,
+        "page": page,
+        "limit": limit,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "events": results
+    }
+
+
+@router.get("/events/{event_id}")
+async def get_sos_event_detail(
+    event_id: str,
+    request: Request,
+    current_user=Depends(get_current_user)
+):
+    check_rate_limit(request, settings.RATE_LIMIT_TRACKING, key_prefix="sos_detail")
+    database = get_database()
+
+    event = await database.emergency_events.find_one({"id": event_id})
+    if not event:
+        raise HTTPException(status_code=404, detail="SOS event not found")
+
+    if event["user_id"] != str(current_user["id"]):
+        raise HTTPException(status_code=403, detail="Not authorized to view this emergency session")
+
+    act_at = event.get("activated_at")
+    if isinstance(act_at, datetime) and act_at.tzinfo is None:
+        act_at = act_at.replace(tzinfo=timezone.utc)
+    canc_at = event.get("cancelled_at")
+    if isinstance(canc_at, datetime) and canc_at.tzinfo is None:
+        canc_at = canc_at.replace(tzinfo=timezone.utc)
+
+    duration_sec = None
+    if act_at:
+        end_time = canc_at if canc_at else datetime.now(timezone.utc)
+        duration_sec = max(0, int((end_time - act_at).total_seconds()))
+
+    # Locations
+    locs_cursor = database.sos_locations.find({"event_id": event_id}).sort("timestamp", 1)
+    locs = await locs_cursor.to_list(length=200)
+
+    # Notifications
+    notifs_cursor = database.notification_logs.find({"event_id": event_id}).sort("attempted_at", 1)
+    notifs = await notifs_cursor.to_list(length=100)
+
+    # Evidence
+    ev_cursor = database.sos_evidence.find({"event_id": event_id}).sort("created_at", 1)
+    ev_list = await ev_cursor.to_list(length=50)
+
+    base_url = (settings.PUBLIC_BASE_URL or settings.BASE_URL).rstrip("/")
+    tracking_token = event.get("tracking_token")
+
+    return {
+        "id": event["id"],
+        "event_id": event["id"],
+        "status": event.get("status", "CANCELLED"),
+        "activated_at": act_at.isoformat() if act_at else None,
+        "cancelled_at": canc_at.isoformat() if canc_at else None,
+        "duration_seconds": duration_sec,
+        "latitude": event.get("latitude"),
+        "longitude": event.get("longitude"),
+        "maps_url": event.get("maps_url"),
+        "tracking_url": f"{base_url}/sos/track/{tracking_token}" if tracking_token else None,
+        "has_video": bool(event.get("video_saved_path")),
+        "locations": [
+            {
+                "latitude": loc["latitude"],
+                "longitude": loc["longitude"],
+                "accuracy": loc.get("accuracy", 0.0),
+                "timestamp": loc["timestamp"].isoformat() if isinstance(loc["timestamp"], datetime) else str(loc["timestamp"])
+            } for loc in locs
+        ],
+        "notifications": [
+            {
+                "id": str(n.get("_id", n.get("id", ""))),
+                "notification_type": n.get("notification_type", "emergency"),
+                "provider": n.get("provider", "unknown"),
+                "status": n.get("status", "unknown"),
+                "auto_delivered": n.get("auto_delivered", False),
+                "recipient_name": n.get("contact_name", "Emergency Contact"),
+                "recipient_phone": mask_phone_number(n.get("contact_phone")),
+                "attempted_at": n["attempted_at"].isoformat() if isinstance(n.get("attempted_at"), datetime) else str(n.get("attempted_at", ""))
+            } for n in notifs
+        ],
+        "evidence": [
+            {
+                "id": e["id"],
+                "type": e.get("type", "video"),
+                "created_at": e["created_at"].isoformat() if isinstance(e.get("created_at"), datetime) else str(e.get("created_at", ""))
+            } for e in ev_list
+        ]
+    }
+
+
+@router.get("/events/{event_id}/timeline")
+async def get_sos_event_timeline(
+    event_id: str,
+    request: Request,
+    current_user=Depends(get_current_user)
+):
+    check_rate_limit(request, settings.RATE_LIMIT_TRACKING, key_prefix="sos_timeline")
+    database = get_database()
+
+    event = await database.emergency_events.find_one({"id": event_id})
+    if not event:
+        raise HTTPException(status_code=404, detail="SOS event not found")
+
+    if event["user_id"] != str(current_user["id"]):
+        raise HTTPException(status_code=403, detail="Not authorized to view this emergency session")
+
+    timeline = []
+
+    # 1. Activation Event
+    act_at = event.get("activated_at")
+    if isinstance(act_at, datetime) and act_at.tzinfo is None:
+        act_at = act_at.replace(tzinfo=timezone.utc)
+    if act_at:
+        timeline.append({
+            "type": "SOS_ACTIVATED",
+            "title": "Emergency SOS Triggered",
+            "description": f"SOS session started at coordinates ({event.get('latitude')}, {event.get('longitude')})",
+            "timestamp": act_at.isoformat(),
+            "raw_timestamp": act_at.timestamp(),
+            "data": {
+                "latitude": event.get("latitude"),
+                "longitude": event.get("longitude"),
+                "maps_url": event.get("maps_url")
+            }
+        })
+
+    # 2. Location Trail Points
+    locs = await database.sos_locations.find({"event_id": event_id}).sort("timestamp", 1).to_list(length=100)
+    for loc in locs:
+        t = loc.get("timestamp")
+        if isinstance(t, datetime) and t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        if t:
+            timeline.append({
+                "type": "LOCATION_UPDATED",
+                "title": "GPS Location Updated",
+                "description": f"Location: {loc['latitude']}, {loc['longitude']}",
+                "timestamp": t.isoformat(),
+                "raw_timestamp": t.timestamp(),
+                "data": {
+                    "latitude": loc["latitude"],
+                    "longitude": loc["longitude"],
+                    "accuracy": loc.get("accuracy", 0.0)
+                }
+            })
+
+    # 3. Notification Attempts
+    notifs = await database.notification_logs.find({"event_id": event_id}).sort("attempted_at", 1).to_list(length=50)
+    for n in notifs:
+        t = n.get("attempted_at")
+        if isinstance(t, datetime) and t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        if t:
+            recip = n.get("contact_name", "Emergency Contact")
+            status_label = n.get("status", "unknown").upper()
+            provider = n.get("provider", "Provider")
+            timeline.append({
+                "type": "NOTIFICATION_DISPATCHED",
+                "title": f"Alert {status_label} ({provider})",
+                "description": f"Notification to {recip} [{mask_phone_number(n.get('contact_phone'))}] marked as {status_label}",
+                "timestamp": t.isoformat(),
+                "raw_timestamp": t.timestamp(),
+                "data": {
+                    "provider": provider,
+                    "status": n.get("status"),
+                    "auto_delivered": n.get("auto_delivered", False),
+                    "notification_type": n.get("notification_type")
+                }
+            })
+
+    # 4. Evidence Uploads
+    evs = await database.sos_evidence.find({"event_id": event_id}).sort("created_at", 1).to_list(length=20)
+    for ev in evs:
+        t = ev.get("created_at")
+        if isinstance(t, datetime) and t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        if t:
+            timeline.append({
+                "type": "EVIDENCE_RECORDED",
+                "title": "Emergency Video Evidence Chunk Saved",
+                "description": f"Evidence chunk {ev['id'][:8]} secured and stored",
+                "timestamp": t.isoformat(),
+                "raw_timestamp": t.timestamp(),
+                "data": {
+                    "evidence_id": ev["id"],
+                    "type": ev.get("type", "video")
+                }
+            })
+
+    # 5. Resolution / Cancellation Event
+    canc_at = event.get("cancelled_at")
+    if isinstance(canc_at, datetime) and canc_at.tzinfo is None:
+        canc_at = canc_at.replace(tzinfo=timezone.utc)
+    if canc_at:
+        timeline.append({
+            "type": "SOS_RESOLVED",
+            "title": "Emergency SOS Resolved",
+            "description": "User cancelled the emergency session. Live tracking terminated.",
+            "timestamp": canc_at.isoformat(),
+            "raw_timestamp": canc_at.timestamp(),
+            "data": {
+                "status": "CANCELLED"
+            }
+        })
+
+    # Sort chronological order
+    timeline.sort(key=lambda x: x["raw_timestamp"])
+    for item in timeline:
+        del item["raw_timestamp"]
+
+    return {
+        "event_id": event_id,
+        "count": len(timeline),
+        "timeline": timeline
+    }
+
+
+
 def generate_live_tracking_html(data: dict, tracking_token: str) -> str:
-    status_color = "#ef4444" if data.get("status") == "ACTIVE" else "#6b7280"
-    status_text = "🚨 SOS ACTIVE" if data.get("status") == "ACTIVE" else "✅ SOS CANCELLED"
+    is_active = data.get("status") == "ACTIVE"
+    status_color = "#ef4444" if is_active else "#64748b"
+    status_text = "🚨 SOS ACTIVE" if is_active else "✅ Emergency Resolved"
+    ws_status_text = '<span class="status-dot"></span>Live WebSocket Connected' if is_active else '<span class="status-dot" style="background:#94a3b8"></span>Live location tracking has ended.'
     lat = data.get("latitude") or (data.get("last_location") or {}).get("latitude") or 0.0
     lng = data.get("longitude") or (data.get("last_location") or {}).get("longitude") or 0.0
     user_name = data.get("user_name", "SafeGuard User")
@@ -352,7 +659,7 @@ def generate_live_tracking_html(data: dict, tracking_token: str) -> str:
         <div class="badge" id="statusBadge">{status_text}</div>
         <h1>SafeGuard Live Tracking: {user_name}</h1>
         <div class="meta">
-            <span>Activated: {activated_at}</span> • <span id="wsStatus"><span class="status-dot"></span>Live WebSocket Connected</span>
+            <span>Activated: {activated_at}</span> • <span id="wsStatus">{ws_status_text}</span>
         </div>
         <div class="actions">
             <a href="{maps_url}" target="_blank" class="btn btn-maps">📍 Open in Google Maps</a>
@@ -405,9 +712,14 @@ def generate_live_tracking_html(data: dict, tracking_token: str) -> str:
                     map.panTo(newPos);
                 }} else if (msg.type === 'status_update') {{
                     const badge = document.getElementById('statusBadge');
+                    const wsStatus = document.getElementById('wsStatus');
+                    const active = msg.status === 'ACTIVE';
                     if (badge) {{
-                        badge.innerText = msg.status === 'ACTIVE' ? '🚨 SOS ACTIVE' : '✅ SOS CANCELLED';
-                        badge.style.background = msg.status === 'ACTIVE' ? '#ef4444' : '#6b7280';
+                        badge.innerText = active ? '🚨 SOS ACTIVE' : '✅ Emergency Resolved';
+                        badge.style.background = active ? '#ef4444' : '#64748b';
+                    }}
+                    if (wsStatus && !active) {{
+                        wsStatus.innerHTML = '<span class="status-dot" style="background:#94a3b8"></span>Live location tracking has ended.';
                     }}
                 }}
             }};
@@ -427,7 +739,7 @@ async def track_sos_event(
     tracking_token: str,
     request: Request
 ):
-
+    check_rate_limit(request, settings.RATE_LIMIT_TRACKING, key_prefix="sos_track")
     database = get_database()
 
     event = await database.emergency_events.find_one(
@@ -605,14 +917,31 @@ async def cancel_sos(
             "type": "status_update",
             "event_id": event["id"],
             "status": "CANCELLED",
-            "cancelled_at": cancelled_at.isoformat()
+            "cancelled_at": cancelled_at.isoformat(),
+            "message": "Emergency Resolved. Live location tracking has ended."
         })
+
+    # Prepare and send resolution notification through truthful notification_service
+    contacts_cursor = database.emergency_contacts.find(
+        {"user_id": str(current_user["id"])}
+    )
+    contacts = await contacts_cursor.to_list(length=100)
+    user_name = current_user.get("name", "SafeGuard User")
+
+    notif_summary = await notification_service.dispatch_resolution_notification(
+        user_name=user_name,
+        contacts=contacts,
+        event_id=event["id"],
+        database=database
+    )
 
     return {
         "success": True,
         "message": "SOS cancelled",
         "event_id": event["id"],
-        "status": "CANCELLED"
+        "status": "CANCELLED",
+        "resolution_notification_sent": notif_summary["auto_delivered"],
+        "notifications": notif_summary
     }
 
 
@@ -689,9 +1018,11 @@ def is_valid_video_signature(header: bytes) -> bool:
 @router.post("/{event_id}/video")
 async def upload_sos_video(
     event_id: str,
+    request: Request,
     file: UploadFile = File(...),
     current_user=Depends(get_current_user)
 ):
+    check_rate_limit(request, settings.RATE_LIMIT_UPLOAD, key_prefix="sos_upload", user_id=str(current_user["id"]))
     database = get_database()
 
     event = await database.emergency_events.find_one({"id": event_id})
@@ -795,45 +1126,28 @@ async def upload_sos_video(
 
     # Send video notification to emergency contacts if not already sent
     if not notification_already_sent:
+        contacts_cursor = database.emergency_contacts.find(
+            {"user_id": str(current_user["id"])}
+        )
+        contacts = await contacts_cursor.to_list(length=100)
+        user_name = current_user.get("name", "SafeGuard User")
+
         maps_url = (
             event.get("maps_url")
             or f"https://www.google.com/maps/?q={event.get('latitude')},{event.get('longitude')}"
         )
 
-        contacts_cursor = database.emergency_contacts.find(
-            {"user_id": str(current_user["id"])}
-        )
-        contacts = await contacts_cursor.to_list(length=100)
-
-        message_body = (
-            f"🚨 SafeGuard Emergency Video\n\n"
-            f"An SOS emergency video has been recorded.\n\n"
-            f"📍 Location:\n"
-            f"{maps_url}\n\n"
-            f"🎥 Emergency video:\n"
-            f"{secure_access_url}\n\n"
-            f"This link expires after 24 hours."
+        notif_summary = await notification_service.dispatch_video_notification(
+            user_name=user_name,
+            secure_video_url=secure_access_url,
+            contacts=contacts,
+            event_id=event_id,
+            maps_url=maps_url,
+            database=database
         )
 
-        for contact in contacts:
-            phone = contact.get("phone")
-            if not phone:
-                continue
-
-            try:
-                whatsapp_number = normalize_whatsapp_number(phone)
-                success, msg, info = send_whatsapp_message(
-                    to_number=whatsapp_number,
-                    body=message_body
-                )
-                if success:
-                    video_notification_sent = True
-                else:
-                    video_notification_errors.append(f"Failed to send WhatsApp video alert to {whatsapp_number}: {msg}")
-            except Exception as ex:
-                video_notification_errors.append(f"Error processing contact {phone}: {str(ex)}")
-
-        if video_notification_sent:
+        if notif_summary["auto_delivered"]:
+            video_notification_sent = True
             await database.emergency_events.update_one(
                 {"id": event_id},
                 {"$set": {"video_notification_sent": True}}
@@ -927,9 +1241,11 @@ async def get_sos_video(
 @router.post("/{event_id}/evidence")
 async def upload_sos_evidence(
     event_id: str,
+    request: Request,
     file: UploadFile = File(...),
     current_user=Depends(get_current_user)
 ):
+    check_rate_limit(request, settings.RATE_LIMIT_UPLOAD, key_prefix="sos_upload", user_id=str(current_user["id"]))
     database = get_database()
     event = await database.emergency_events.find_one({"id": event_id})
     if not event:
@@ -1103,9 +1419,26 @@ async def access_evidence_by_tracking_token(tracking_token: str, evidence_id: st
 
 @router.websocket("/ws/sos/{tracking_token}")
 async def websocket_endpoint(websocket: WebSocket, tracking_token: str):
+    database = get_database()
+    event = await database.emergency_events.find_one({"tracking_token": tracking_token})
+    if not event:
+        await websocket.close(code=1008, reason="Invalid tracking token")
+        return
+
     await manager.connect(tracking_token, websocket)
+    if event.get("status") != "ACTIVE":
+        try:
+            await websocket.send_json({
+                "type": "status_update",
+                "event_id": event["id"],
+                "status": event.get("status", "CANCELLED"),
+                "message": "Emergency Resolved. Live location tracking has ended."
+            })
+        except Exception:
+            pass
+
     try:
         while True:
             await websocket.receive_text()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, Exception):
         manager.disconnect(tracking_token, websocket)

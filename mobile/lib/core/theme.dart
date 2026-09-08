@@ -54,12 +54,10 @@ class AppTheme {
         primary: primaryCrimson,
         secondary: secondaryCyan,
         surface: surfaceDark,
-        background: backgroundDark,
         error: errorRed,
         onPrimary: Colors.white,
         onSecondary: Colors.white,
         onSurface: textPrimary,
-        onBackground: textPrimary,
       ),
       textTheme: GoogleFonts.interTextTheme(
         ThemeData.dark().textTheme.copyWith(

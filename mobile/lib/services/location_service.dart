@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
 class LocationService {
@@ -47,10 +48,56 @@ class LocationService {
     }
   }
 
-  static Stream<Position> getLocationStream({int distanceFilterMeters = 5, int intervalSeconds = 5}) {
-    const LocationSettings locationSettings = LocationSettings(
+  static LocationSettings getLocationSettings({
+    bool isEmergency = false,
+    int distanceFilterMeters = 5,
+    int intervalSeconds = 5,
+  }) {
+    if (kIsWeb) {
+      return LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: distanceFilterMeters,
+      );
+    }
+
+    if (defaultTargetPlatform == TargetPlatform.android && isEmergency) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: distanceFilterMeters,
+        intervalDuration: Duration(seconds: intervalSeconds),
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: "SafeGuard SOS Active",
+          notificationText: "SafeGuard SOS Active — Live location sharing is running",
+          notificationIcon: AndroidResource(name: 'ic_launcher', defType: 'mipmap'),
+          enableWakeLock: true,
+        ),
+      );
+    } else if (defaultTargetPlatform == TargetPlatform.iOS && isEmergency) {
+      return AppleSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: distanceFilterMeters,
+        activityType: ActivityType.fitness,
+        pauseLocationUpdatesAutomatically: false,
+        showBackgroundLocationIndicator: true,
+        allowBackgroundLocationUpdates: true,
+      );
+    }
+
+    return LocationSettings(
       accuracy: LocationAccuracy.high,
-      distanceFilter: 5,
+      distanceFilter: distanceFilterMeters,
+    );
+  }
+
+  static Stream<Position> getLocationStream({
+    bool isEmergency = false,
+    int distanceFilterMeters = 5,
+    int intervalSeconds = 5,
+  }) {
+    final locationSettings = getLocationSettings(
+      isEmergency: isEmergency,
+      distanceFilterMeters: distanceFilterMeters,
+      intervalSeconds: intervalSeconds,
     );
 
     return Geolocator.getPositionStream(locationSettings: locationSettings);
