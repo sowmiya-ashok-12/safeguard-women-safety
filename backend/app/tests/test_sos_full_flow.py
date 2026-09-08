@@ -127,7 +127,7 @@ async def test_full_sos_lifecycle():
 
 
         # 6. Upload Emergency Video
-        video_content = b"0000ftypmp42fakeemergencyvideobytes"
+        video_content = b"\x00\x00\x00\x18ftypmp42" + (b"E" * 2000)
         files = {"file": ("sos_emergency.mp4", video_content, "video/mp4")}
         upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=headers)
         assert upload_res.status_code == 200

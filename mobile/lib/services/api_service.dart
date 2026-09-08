@@ -1,8 +1,8 @@
 import 'dart:convert';
-import 'dart:io';
 import 'package:http/http.dart' as http;
 import '../core/constants.dart';
 import '../core/storage.dart';
+import 'video_upload_service.dart';
 
 class ApiException implements Exception {
   final String message;
@@ -41,10 +41,8 @@ class ApiService {
         const Duration(seconds: 15),
       );
       return _processResponse(response);
-    } on SocketException {
-      throw ApiException('Unable to connect to SafeGuard server. Please check your network connection.');
     } on http.ClientException {
-      throw ApiException('Network connection failed.');
+      throw ApiException('Network connection failed. Please check your network connection.');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(e.toString());
@@ -68,8 +66,8 @@ class ApiService {
       ).timeout(const Duration(seconds: 20));
 
       return _processResponse(response);
-    } on SocketException {
-      throw ApiException('Unable to connect to SafeGuard server. Please check your network connection.');
+    } on http.ClientException {
+      throw ApiException('Network connection failed. Please check your network connection.');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(e.toString());
@@ -93,8 +91,8 @@ class ApiService {
       ).timeout(const Duration(seconds: 15));
 
       return _processResponse(response);
-    } on SocketException {
-      throw ApiException('Unable to connect to SafeGuard server.');
+    } on http.ClientException {
+      throw ApiException('Network connection failed.');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(e.toString());
@@ -112,18 +110,17 @@ class ApiService {
       );
 
       return _processResponse(response);
-    } on SocketException {
-      throw ApiException('Unable to connect to SafeGuard server.');
+    } on http.ClientException {
+      throw ApiException('Network connection failed.');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(e.toString());
     }
   }
 
-  static Future<dynamic> uploadMultipart(
+  static Future<dynamic> uploadMultipartFile(
     String endpoint,
-    String fieldName,
-    String filePath, {
+    http.MultipartFile multipartFile, {
     Map<String, String>? extraFields,
     bool requiresAuth = true,
   }) async {
@@ -143,15 +140,6 @@ class ApiService {
         request.fields.addAll(extraFields);
       }
 
-      final file = File(filePath);
-      if (!await file.exists()) {
-        throw ApiException('Video evidence file does not exist locally: $filePath');
-      }
-
-      final multipartFile = await http.MultipartFile.fromPath(
-        fieldName,
-        filePath,
-      );
       request.files.add(multipartFile);
 
       final streamedResponse = await request.send().timeout(
@@ -160,12 +148,35 @@ class ApiService {
       final response = await http.Response.fromStream(streamedResponse);
 
       return _processResponse(response);
-    } on SocketException {
+    } on http.ClientException {
       throw ApiException('Network error during video evidence upload.');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(e.toString());
     }
+  }
+
+  static Future<dynamic> uploadMultipart(
+    String endpoint,
+    String fieldName,
+    String filePath, {
+    Map<String, String>? extraFields,
+    bool requiresAuth = true,
+    String? eventId,
+  }) async {
+    final parsedEventId = eventId ?? 'evidence';
+    final multipartFile = await VideoUploadService.createMultipartFile(
+      fieldName: fieldName,
+      filePath: filePath,
+      eventId: parsedEventId,
+    );
+
+    return uploadMultipartFile(
+      endpoint,
+      multipartFile,
+      extraFields: extraFields,
+      requiresAuth: requiresAuth,
+    );
   }
 
   static dynamic _processResponse(http.Response response) {

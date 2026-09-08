@@ -60,6 +60,7 @@ class SosService {
       '/sos/$eventId/video',
       'file',
       filePath,
+      eventId: eventId,
       requiresAuth: true,
     );
 
@@ -77,6 +78,7 @@ class SosService {
       '/sos/$eventId/evidence',
       'file',
       filePath,
+      eventId: eventId,
       requiresAuth: true,
     );
 

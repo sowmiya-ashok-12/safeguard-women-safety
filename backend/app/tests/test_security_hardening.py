@@ -130,13 +130,13 @@ async def test_cross_user_sos_and_evidence_authorization():
         assert "Not authorized" in loc_res.json()["detail"]
 
         # 5. User B attempts to upload video to User A's event -> 403 Forbidden
-        fake_video = b"fake video bytes header" + b"\x00" * 50
-        files = {"file": ("test.mp4", fake_video, "video/mp4")}
+        valid_video = b"\x00\x00\x00\x18ftypmp42" + (b"\x00" * 1500)
+        files = {"file": ("test.mp4", valid_video, "video/mp4")}
         vid_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=headers_b)
         assert vid_res.status_code == 403
 
         # 6. User B attempts to upload evidence chunk to User A's event -> 403 Forbidden
-        ev_files = {"file": ("chunk.mp4", fake_video, "video/mp4")}
+        ev_files = {"file": ("chunk.mp4", valid_video, "video/mp4")}
         ev_res = await ac.post(f"/sos/{event_id}/evidence", files=ev_files, headers=headers_b)
         assert ev_res.status_code == 403
 

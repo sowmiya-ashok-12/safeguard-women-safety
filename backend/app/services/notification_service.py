@@ -291,38 +291,20 @@ class NotificationService:
                 continue
             seen_recipients.add(normalized_phone)
 
-            delivered = False
-            for provider in self.providers:
-                if provider.is_automatic and provider.is_configured():
-                    attempt = await provider.send_notification(
-                        recipient=normalized_phone,
-                        message=message_body,
-                        notification_type="emergency",
-                        contact_name=c_name,
-                        context={"event_id": event_id, "tracking_url": tracking_url}
-                    )
-                    results.append(attempt)
-                    await self.log_notification_attempt(database, attempt, event_id)
-                    if attempt.status == NotificationState.SENT:
-                        delivered = True
-                        break
-
-            if not delivered:
-                fallback_provider = DemoWhatsAppDeepLinkProvider()
-                attempt = await fallback_provider.send_notification(
-                    recipient=normalized_phone,
-                    message=message_body,
-                    notification_type="emergency",
-                    contact_name=c_name,
-                    context={"event_id": event_id, "tracking_url": tracking_url}
-                )
-                results.append(attempt)
-                await self.log_notification_attempt(database, attempt, event_id)
+            attempt = await DemoWhatsAppDeepLinkProvider().send_notification(
+                recipient=normalized_phone,
+                message=message_body,
+                notification_type="emergency",
+                contact_name=c_name,
+                context={"event_id": event_id, "tracking_url": tracking_url}
+            )
+            results.append(attempt)
+            await self.log_notification_attempt(database, attempt, event_id)
 
         sent_count = sum(1 for r in results if r.status == NotificationState.SENT)
         prepared_count = sum(1 for r in results if r.status == NotificationState.PREPARED)
         failed_count = sum(1 for r in results if r.status == NotificationState.FAILED)
-        auto_delivered = sent_count > 0 and prepared_count == 0
+        auto_delivered = False
 
         return {
             "total_contacts": len(contacts),
@@ -447,33 +429,15 @@ class NotificationService:
                 continue
             seen_recipients.add(normalized_phone)
 
-            delivered = False
-            for provider in self.providers:
-                if provider.is_automatic and provider.is_configured():
-                    attempt = await provider.send_notification(
-                        recipient=normalized_phone,
-                        message=message_body,
-                        notification_type="video_evidence",
-                        contact_name=c_name,
-                        context={"event_id": event_id}
-                    )
-                    results.append(attempt)
-                    await self.log_notification_attempt(database, attempt, event_id)
-                    if attempt.status == NotificationState.SENT:
-                        delivered = True
-                        break
-
-            if not delivered:
-                fallback_provider = DemoWhatsAppDeepLinkProvider()
-                attempt = await fallback_provider.send_notification(
-                    recipient=normalized_phone,
-                    message=message_body,
-                    notification_type="video_evidence",
-                    contact_name=c_name,
-                    context={"event_id": event_id}
-                )
-                results.append(attempt)
-                await self.log_notification_attempt(database, attempt, event_id)
+            attempt = await DemoWhatsAppDeepLinkProvider().send_notification(
+                recipient=normalized_phone,
+                message=message_body,
+                notification_type="video_evidence",
+                contact_name=c_name,
+                context={"event_id": event_id}
+            )
+            results.append(attempt)
+            await self.log_notification_attempt(database, attempt, event_id)
 
         sent_count = sum(1 for r in results if r.status == NotificationState.SENT)
         prepared_count = sum(1 for r in results if r.status == NotificationState.PREPARED)
@@ -482,8 +446,76 @@ class NotificationService:
             "total_contacts": len(contacts),
             "sent_count": sent_count,
             "prepared_count": prepared_count,
-            "auto_delivered": sent_count > 0 and prepared_count == 0,
+            "auto_delivered": False,
             "results": [r.model_dump() for r in results]
+        }
+
+    async def dispatch_combined_emergency_notification(
+        self,
+        user_name: str,
+        tracking_url: str,
+        secure_video_url: str,
+        contacts: List[Dict[str, Any]],
+        event_id: str,
+        database=None
+    ) -> Dict[str, Any]:
+        message_body = (
+            "🚨 SAFEGUARD EMERGENCY ALERT\n\n"
+            f"{user_name} has activated an emergency SOS.\n\n"
+            "📍 LIVE LOCATION / TRACKING:\n"
+            f"{tracking_url}\n\n"
+            "🎥 EMERGENCY VIDEO:\n"
+            f"{secure_video_url}\n\n"
+            "⚠️ Please check immediately and contact emergency services if necessary."
+        )
+
+        results: List[NotificationResult] = []
+        seen_recipients = set()
+        for contact in contacts:
+            contact_name = contact.get("name", "Emergency Contact")
+            is_valid, normalized_phone, error_message = self.validate_contact(contact)
+            if not is_valid:
+                result = NotificationResult(
+                    contact_name=contact_name,
+                    recipient=contact.get("phone", "unknown"),
+                    provider="Validation",
+                    notification_type="combined_emergency",
+                    status=NotificationState.FAILED,
+                    auto_delivered=False,
+                    error_message=error_message,
+                    attempted_at=datetime.now(timezone.utc),
+                )
+                results.append(result)
+                await self.log_notification_attempt(database, result, event_id)
+                continue
+
+            if normalized_phone in seen_recipients:
+                continue
+            seen_recipients.add(normalized_phone)
+
+            result = await DemoWhatsAppDeepLinkProvider().send_notification(
+                recipient=normalized_phone,
+                message=message_body,
+                notification_type="combined_emergency",
+                contact_name=contact_name,
+                context={
+                    "event_id": event_id,
+                    "tracking_url": tracking_url,
+                    "secure_video_url": secure_video_url,
+                },
+            )
+            results.append(result)
+            await self.log_notification_attempt(database, result, event_id)
+
+        prepared_count = sum(1 for result in results if result.status == NotificationState.PREPARED)
+        failed_count = sum(1 for result in results if result.status == NotificationState.FAILED)
+        return {
+            "total_contacts": len(contacts),
+            "sent_count": 0,
+            "prepared_count": prepared_count,
+            "failed_count": failed_count,
+            "auto_delivered": False,
+            "results": [result.model_dump() for result in results],
         }
 
 notification_service = NotificationService()

@@ -21,6 +21,7 @@ class SosProvider extends ChangeNotifier {
 
   VideoUploadState _videoUploadState = VideoUploadState.idle;
   WhatsAppDeliveryState _whatsappState = WhatsAppDeliveryState.idle;
+  String? _whatsappUrl;
   String? _errorMessage;
   bool _isLoading = false;
 
@@ -37,6 +38,7 @@ class SosProvider extends ChangeNotifier {
   List<SosLocation> get locationHistory => List.unmodifiable(_locationHistory);
   VideoUploadState get videoUploadState => _videoUploadState;
   WhatsAppDeliveryState get whatsappState => _whatsappState;
+  String? get whatsappUrl => _whatsappUrl;
   String? get errorMessage => _errorMessage;
   bool get isLoading => _isLoading;
 
@@ -75,6 +77,7 @@ class SosProvider extends ChangeNotifier {
       // 2. Activate SOS on backend
       final event = await SosService.activateSos(latitude: lat, longitude: lng);
       _activeEvent = event;
+      _whatsappUrl = event.primaryDeepLink;
 
       // WhatsApp status determination
       if (event.notificationSent) {
@@ -202,17 +205,24 @@ class SosProvider extends ChangeNotifier {
     try {
       final result = await SosService.uploadVideo(eventId, filePath);
       _videoUploadState = VideoUploadState.uploaded;
+      _whatsappUrl = result['whatsapp_url']?.toString() ?? _whatsappUrl;
       
-      // If notification was sent for video
+      // If notification was sent for video or prepared
       if (result['video_notification_sent'] == true) {
         _whatsappState = WhatsAppDeliveryState.sent;
+      } else if (result['notification_status'] == 'prepared' ||
+          (result['notifications'] is Map && (result['notifications']['prepared_count'] ?? 0) > 0)) {
+        _whatsappState = WhatsAppDeliveryState.prepared;
+      } else if (result['notification_status'] == 'failed') {
+        _whatsappState = WhatsAppDeliveryState.failed;
       }
       notifyListeners();
       return true;
     } catch (e) {
       // Save offline queue for background retry
       await PendingUploadService.savePendingUpload(eventId, filePath);
-      _videoUploadState = VideoUploadState.queued;
+      _videoUploadState = VideoUploadState.failed;
+      _errorMessage = 'Emergency video upload failed. Please retry.';
       notifyListeners();
       return false;
     }
@@ -254,6 +264,7 @@ class SosProvider extends ChangeNotifier {
       _activeEvent = null;
       _videoUploadState = VideoUploadState.idle;
       _whatsappState = WhatsAppDeliveryState.idle;
+      _whatsappUrl = null;
       _locationHistory.clear();
       _isLoading = false;
       notifyListeners();

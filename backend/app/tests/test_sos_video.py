@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlparse
 import pytest
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone, timedelta
@@ -93,20 +94,20 @@ async def test_authenticated_owner_can_access_video_and_other_user_forbidden():
         assert activate_res.status_code == 200
         event_id = activate_res.json()["event_id"]
         
-        # Upload fake video bytes
-        fake_video_content = b"fake video bytes"
-        files = {"file": ("test_video.mp4", fake_video_content, "video/mp4")}
+        # Upload valid MP4 video bytes
+        valid_video_content = b"\x00\x00\x00\x18ftypmp42" + (b"V" * 2000)
+        files = {"file": ("test_video.mp4", valid_video_content, "video/mp4")}
         
         upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=owner_headers)
         assert upload_res.status_code == 200
         assert upload_res.json()["video_url"] == f"/sos/{event_id}/video"
-        assert "access_token" in upload_res.json()
         assert "access_url" in upload_res.json()
+        assert "video_saved_path" not in upload_res.json()
         
         # Owner accesses their video
         get_res = await ac.get(f"/sos/{event_id}/video", headers=owner_headers)
         assert get_res.status_code == 200
-        assert get_res.content == fake_video_content
+        assert get_res.content == valid_video_content
         
         # Another user attempts access -> 403 Forbidden
         forbidden_res = await ac.get(f"/sos/{event_id}/video", headers=other_headers)
@@ -143,20 +144,19 @@ async def test_emergency_contact_token_valid_and_invalid():
         activate_res = await ac.post("/sos/activate", json={"latitude": 12.34, "longitude": 56.78}, headers=owner_headers)
         event_id = activate_res.json()["event_id"]
         
-        fake_video_content = b"emergency video content for contact"
-        files = {"file": ("test_video.mp4", fake_video_content, "video/mp4")}
+        valid_video_content = b"\x00\x00\x00\x18ftypmp42" + (b"C" * 2000)
+        files = {"file": ("test_video.mp4", valid_video_content, "video/mp4")}
         
         upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=owner_headers)
         assert upload_res.status_code == 200
         upload_data = upload_res.json()
         
-        access_token = upload_data["access_token"]
         access_url = upload_data["access_url"]
         
         # Valid unauthenticated access using token URL
         contact_res = await ac.get(access_url)
         assert contact_res.status_code == 200
-        assert contact_res.content == fake_video_content
+        assert contact_res.content == valid_video_content
         
         # Invalid token -> 404
         invalid_res = await ac.get("/sos/video/access/invalid_token_123")
@@ -171,7 +171,8 @@ async def test_emergency_contact_token_expired():
         activate_res = await ac.post("/sos/activate", json={"latitude": 12.34, "longitude": 56.78}, headers=owner_headers)
         event_id = activate_res.json()["event_id"]
         
-        files = {"file": ("test_video.mp4", b"video data", "video/mp4")}
+        valid_video_content = b"\x00\x00\x00\x18ftypmp42" + (b"E" * 2000)
+        files = {"file": ("test_video.mp4", valid_video_content, "video/mp4")}
         upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=owner_headers)
         access_url = upload_res.json()["access_url"]
         
@@ -199,7 +200,8 @@ async def test_emergency_contact_token_revocation():
         activate_res = await ac.post("/sos/activate", json={"latitude": 12.34, "longitude": 56.78}, headers=owner_headers)
         event_id = activate_res.json()["event_id"]
         
-        files = {"file": ("test_video.mp4", b"video data", "video/mp4")}
+        valid_video_content = b"\x00\x00\x00\x18ftypmp42" + (b"R" * 2000)
+        files = {"file": ("test_video.mp4", valid_video_content, "video/mp4")}
         upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=owner_headers)
         access_url = upload_res.json()["access_url"]
         
@@ -237,30 +239,25 @@ async def test_video_upload_notification_flow_and_no_raw_token_in_db():
             # Activate SOS
             activate_res = await ac.post("/sos/activate", json={"latitude": 13.0827, "longitude": 80.2707}, headers=headers)
             event_id = activate_res.json()["event_id"]
-            maps_url = activate_res.json()["maps_url"]
             
             # Reset mock messages call count from activation notification
             mock_messages.create.reset_mock()
             
             # Upload video
-            files = {"file": ("sos_video.mp4", b"video data", "video/mp4")}
+            valid_video_content = b"\x00\x00\x00\x18ftypmp42" + (b"N" * 2000)
+            files = {"file": ("sos_video.mp4", valid_video_content, "video/mp4")}
             upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=headers)
             assert upload_res.status_code == 200
             
             upload_data = upload_res.json()
-            raw_token = upload_data["access_token"]
             access_url = upload_data["access_url"]
+            raw_token = urlparse(access_url).path.rsplit("/", 1)[-1]
             
             # Verify URL uses PUBLIC_BASE_URL
             assert access_url.startswith("https://safeguard.example.com/sos/video/access/")
             
-            # Verify Twilio notification was triggered
-            assert mock_messages.create.called
-            call_args = mock_messages.create.call_args[1]
-            assert call_args["to"] == "whatsapp:+919876543210"
-            assert maps_url in call_args["body"]
-            assert access_url in call_args["body"]
-            assert "This link expires after 24 hours." in call_args["body"]
+            # Video notifications use the demo deep-link provider even when Twilio is configured.
+            assert not mock_messages.create.called
             
             # Verify raw token is NOT in MongoDB
             test_db = db.client[TEST_DATABASE_NAME]
@@ -268,7 +265,7 @@ async def test_video_upload_notification_flow_and_no_raw_token_in_db():
             assert "video_token_hash" in db_event
             assert db_event["video_token_hash"] != raw_token
             assert "access_token" not in db_event
-            assert db_event["video_notification_sent"] is True
+            assert db_event["video_notification_status"] == "prepared"
             
             # Duplicate upload should NOT resend notification
             mock_messages.create.reset_mock()
@@ -294,7 +291,8 @@ async def test_twilio_failure_preserves_video():
             activate_res = await ac.post("/sos/activate", json={"latitude": 13.0827, "longitude": 80.2707}, headers=headers)
             event_id = activate_res.json()["event_id"]
             
-            files = {"file": ("sos_video.mp4", b"important emergency video content", "video/mp4")}
+            valid_video_content = b"\x00\x00\x00\x18ftypmp42" + (b"F" * 2000)
+            files = {"file": ("sos_video.mp4", valid_video_content, "video/mp4")}
             upload_res = await ac.post(f"/sos/{event_id}/video", files=files, headers=headers)
             
             # Upload must succeed despite Twilio error
@@ -304,4 +302,4 @@ async def test_twilio_failure_preserves_video():
             # Video access must still work
             access_res = await ac.get(access_url)
             assert access_res.status_code == 200
-            assert access_res.content == b"important emergency video content"
+            assert access_res.content == valid_video_content

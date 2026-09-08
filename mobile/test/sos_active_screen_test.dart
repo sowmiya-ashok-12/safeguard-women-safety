@@ -224,6 +224,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
 
       expect(mockCameraPlatform.startRecordingCount, 1);
+      expect(find.text('STOP RECORDING & UPLOAD VIDEO'), findsOneWidget);
+      expect(find.text('STOP AND UPLOAD VIDEO FIRST'), findsOneWidget);
       
       // Simulate stopping recording via Long Press Cancel button
       await tester.longPress(find.text('PRESS & HOLD TO CANCEL SOS'));
