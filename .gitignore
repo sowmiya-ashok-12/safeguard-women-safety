@@ -39,3 +39,5 @@ uploads/
 backend/uploads/
 backend/venv/
 backend/.venv/
+.env
+**/.env
